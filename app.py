@@ -1,25 +1,45 @@
 """
-ct_parser.py - parser for Siemens SOMATOM "IEC Constancy / IEC Constancy Reference"
-PDF reports (tested on a SOMATOM go.Top report, 46 pages, VB20A).
+CT IEC Constancy QC Reporter  (app.py)
+Single self-contained file: PDF parser + app (no other module needed).
 
-Design rules
-------------
-* Tolerances are read from the PDF as numeric low/high limits.
-* Status is COMPUTED from value vs limits (never assumed).
-* The PDF's own reported status (In Tol./Out Tol./OK/Not OK) and the Summary page are
-  used only as a cross-check. Any disagreement -> status "REVIEW" + a warning.
-* Nothing is invented. If something cannot be parsed -> a "REVIEW" row, not a "PASS".
-* Statuses: PASS, FAIL, REVIEW, CANCELED.
-
-Public API (same return shape as the old parse_ct_pdf):
-    meta, results, text, sections_map = parse_ct_pdf(file_or_path)
+Repeated tests: for every function (Noise, Table Positioning, ...) the attempt with the
+LATEST start time is the FINAL result. Older attempts stay in the history marked
+SUPERSEDED, so nothing is deleted. A canceled repeat never replaces a real result.
 """
-import re
-import sys
+import base64
 from datetime import datetime
+import io
+from pathlib import Path
+import re
+from xml.sax.saxutils import escape
 
-from pypdf import PdfReader
+import matplotlib
 
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import pandas as pd  # noqa: E402
+from reportlab.lib import colors  # noqa: E402
+from reportlab.lib.pagesizes import A4  # noqa: E402
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet  # noqa: E402
+from reportlab.platypus import (  # noqa: E402
+    HRFlowable,
+    Image as RLImage,
+    Paragraph,
+    SimpleDocTemplate,
+    Spacer,
+    Table,
+    TableStyle,
+)
+import requests  # noqa: E402
+import streamlit as st  # noqa: E402
+
+from pypdf import PdfReader  # noqa: E402
+
+# =========================================================
+# PDF PARSER  (Siemens SOMATOM IEC Constancy / Constancy Reference)
+# Status is COMPUTED from value vs numeric tolerance; nothing is invented.
+# Statuses: PASS, FAIL, REVIEW, CANCELED.
+# =========================================================
 # ----------------------------------------------------------------------------
 # Regex building blocks
 # ----------------------------------------------------------------------------
@@ -570,24 +590,592 @@ def resolve_finals(df):
     return out
 
 
-# ----------------------------------------------------------------------------
-# CLI:  python ct_parser.py report.pdf
-# ----------------------------------------------------------------------------
-if __name__ == "__main__":
-    path = sys.argv[1]
-    meta, results, _, secs = parse_ct_pdf(path)
-    print("META:", {k: v for k, v in meta.items() if k not in ("summary", "warnings")})
-    print("SUMMARY (from PDF):", meta["summary"])
-    print("SECTIONS:", list(secs))
-    from collections import Counter
-    c = Counter((r["function"], r["status"]) for r in results)
-    for (f, s), n in sorted(c.items()):
-        print(f"  {f:32s} {s:9s} {n}")
-    print("\nNON-PASS ROWS:")
+
+APP_TITLE = "CT IEC Constancy QC Reporter"
+
+# =========================================================
+# CONFIG / SECRETS
+# =========================================================
+sec_github = {}
+try:
+    if hasattr(st, "secrets") and st.secrets:
+        if "github" in st.secrets:
+            sec_github = st.secrets["github"]
+        else:
+            sec_github = {
+                "token": st.secrets.get("GITHUB_TOKEN") or st.secrets.get("token", ""),
+                "owner": st.secrets.get("GITHUB_OWNER") or st.secrets.get("owner", ""),
+                "repo": st.secrets.get("GITHUB_REPO") or st.secrets.get("repo", ""),
+                "branch": st.secrets.get("GITHUB_BRANCH") or st.secrets.get("branch", "main"),
+                "path": st.secrets.get("GITHUB_CSV_PATH") or st.secrets.get("path", "ct_qc_data/ct_qc_history.csv"),
+            }
+except Exception:
+    sec_github = {}
+
+DEFAULT_GITHUB_OWNER = sec_github.get("owner", "gmenikou")
+DEFAULT_GITHUB_REPO = sec_github.get("repo", "ct-qc")
+DEFAULT_GITHUB_BRANCH = sec_github.get("branch", "main")
+DEFAULT_GITHUB_CSV_PATH = sec_github.get("path", "ct_qc_data/ct_qc_history.csv")
+DEFAULT_GITHUB_TOKEN = sec_github.get("token", "")
+
+DATA_DIR = Path("ct_qc_data")
+LOCAL_HISTORY_CSV = DATA_DIR / "ct_qc_history.csv"
+REPORTS_DIR = DATA_DIR / "reports"
+CHARTS_DIR = DATA_DIR / "charts"
+LOGO_PATH = DATA_DIR / "logo.png"
+for _d in (DATA_DIR, REPORTS_DIR, CHARTS_DIR):
+    _d.mkdir(exist_ok=True)
+
+FUNC_ORDER = [n for n in SECTION_NAMES if n != "Calibration"]
+STATUS_RANK = {"FAIL": 3, "CONFLICT": 3, "REVIEW": 2, "CANCELED": 1, "PASS": 0}
+STATUS_COLOR = {"PASS": "#16a34a", "FAIL": "#dc2626"}  # everything else amber
+AMBER = "#d97706"
+SUPERSEDED_STATES = ["SUPERSEDED", "CANCELED_ATTEMPT", "CONFLICT"]
+DEDUPE_KEY = ["scanner_id", "timestamp", "func_start", "test_name", "sequence_label"]
+
+
+# =========================================================
+# HELPERS
+# =========================================================
+def build_scanner_id(site_name, scanner_name):
+    raw = f"{str(site_name).strip()}__{str(scanner_name).strip()}".lower()
+    return re.sub(r"[^a-z0-9]+", "_", raw).strip("_") or "unknown_scanner"
+
+
+def sanitize_filename(text):
+    return re.sub(r"[^A-Za-z0-9_-]+", "_", str(text or "").strip()) or "file"
+
+
+def format_num(v, digits=2):
+    if v is None or pd.isna(v):
+        return ""
+    try:
+        fv = float(v)
+    except Exception:
+        return str(v)
+    if fv == 0:
+        return "0"
+    if abs(fv) < 0.01:
+        return f"{fv:.7g}"
+    if abs(fv - round(fv)) < 1e-9:
+        return str(int(round(fv)))
+    return f"{fv:.{digits}f}"
+
+
+def short_time(iso):
+    try:
+        return pd.to_datetime(iso).strftime("%H:%M:%S")
+    except Exception:
+        return str(iso or "")
+
+
+def mode_of(label):
+    return str(label).split(" | ")[0]
+
+
+def worst(statuses):
+    statuses = [s for s in statuses if s]
+    return max(statuses, key=lambda s: STATUS_RANK.get(s, 2)) if statuses else ""
+
+
+def ct_sort_key(test_name):
+    return (TEST_ORDER.index(test_name), "") if test_name in TEST_ORDER else (999, str(test_name))
+
+
+def func_sort_key(func):
+    return FUNC_ORDER.index(func) if func in FUNC_ORDER else 999
+
+
+HISTORY_COLS = [
+    "timestamp", "session_label", "site_name", "scanner_name", "scanner_id", "test_name",
+    "value", "unit", "criteria", "status", "details", "source_file", "sequence_label",
+    "function", "func_start", "tol_low", "tol_high",
+]
+NUM_COLS = ["value", "tol_low", "tol_high"]
+
+
+def empty_history_df():
+    return pd.DataFrame(columns=HISTORY_COLS)
+
+
+def normalize_history_df(df):
+    if df is None or df.empty:
+        return empty_history_df()
+    df = df.copy()
+    for c in HISTORY_COLS:
+        if c not in df.columns:
+            df[c] = None
+    for c in HISTORY_COLS:
+        if c in NUM_COLS:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+        else:
+            df[c] = df[c].fillna("").astype(str)
+    missing = df["scanner_id"].str.strip() == ""
+    if missing.any():
+        df.loc[missing, "scanner_id"] = df.loc[missing].apply(
+            lambda r: build_scanner_id(r["site_name"], r["scanner_name"]), axis=1)
+    return df[HISTORY_COLS]
+
+
+def merge_histories(*dfs):
+    """Union of histories; identical rows are stored once (safe against double upload)."""
+    frames = [normalize_history_df(d) for d in dfs if d is not None and not d.empty]
+    if not frames:
+        return empty_history_df()
+    return pd.concat(frames, ignore_index=True).drop_duplicates(subset=DEDUPE_KEY, keep="last").reset_index(drop=True)
+
+
+# =========================================================
+# STORAGE (local + GitHub)
+# =========================================================
+def load_local_history():
+    if LOCAL_HISTORY_CSV.exists():
+        try:
+            return normalize_history_df(pd.read_csv(LOCAL_HISTORY_CSV))
+        except Exception:
+            st.error("Could not read the local history file; showing empty history.")
+    return empty_history_df()
+
+
+def save_local_history(df):
+    normalize_history_df(df).to_csv(LOCAL_HISTORY_CSV, index=False)
+
+
+def github_is_ready(cfg):
+    return bool(cfg and cfg.get("token") and cfg.get("owner") and cfg.get("repo") and cfg.get("path"))
+
+
+def _gh_url(cfg):
+    return f"https://api.github.com/repos/{cfg['owner']}/{cfg['repo']}/contents/{cfg['path']}"
+
+
+def fetch_github_csv(cfg):
+    """Returns (df, error_message). Raw media type works for files above 1 MB too."""
+    if not github_is_ready(cfg):
+        return None, "GitHub is not configured."
+    headers = {"Authorization": f"Bearer {cfg['token']}", "Accept": "application/vnd.github.raw+json"}
+    try:
+        resp = requests.get(_gh_url(cfg), headers=headers, params={"ref": cfg.get("branch", "main")}, timeout=20)
+    except Exception as e:
+        return None, f"Network error: {e}"
+    if resp.status_code == 404:
+        return empty_history_df(), None
+    if resp.status_code != 200:
+        return None, f"GitHub returned {resp.status_code}: {resp.text[:200]}"
+    try:
+        return normalize_history_df(pd.read_csv(io.StringIO(resp.text))), None
+    except Exception as e:
+        return None, f"Could not parse CSV from GitHub: {e}"
+
+
+def push_github_csv(cfg, df, message):
+    """Returns (ok, message)."""
+    if not github_is_ready(cfg):
+        return False, "GitHub is not configured."
+    headers = {"Authorization": f"Bearer {cfg['token']}"}
+    branch = cfg.get("branch", "main")
+    try:
+        g = requests.get(_gh_url(cfg), headers=headers, params={"ref": branch}, timeout=20)
+        sha = g.json().get("sha") if g.status_code == 200 else None
+        payload = {
+            "message": message,
+            "content": base64.b64encode(normalize_history_df(df).to_csv(index=False).encode("utf-8")).decode(),
+            "branch": branch,
+        }
+        if sha:
+            payload["sha"] = sha
+        p = requests.put(_gh_url(cfg), headers=headers, json=payload, timeout=30)
+    except Exception as e:
+        return False, f"Network error: {e}"
+    if p.status_code in (200, 201):
+        return True, "Pushed to GitHub."
+    if p.status_code in (409, 422):
+        return False, "GitHub conflict: the file changed remotely. Click 'Fetch History from GitHub' and commit again."
+    return False, f"GitHub returned {p.status_code}: {p.text[:200]}"
+
+
+# =========================================================
+# BUILDING ROWS FROM A PARSED PDF
+# =========================================================
+def rows_from_parsed(meta, results, source_name, site, scanner, session_label):
+    sid = build_scanner_id(site, scanner)
+    ts = meta["timestamp_iso"] or datetime.now().isoformat(timespec="seconds")
+    rows = []
     for r in results:
-        if r["status"] != "PASS":
-            print(f"  [{r['status']}] {r['test_name']} | {r['sequence_label']} | {r['value']} | {r['criteria']} | {r['details']}")
-    print("\nWARNINGS:")
-    for w in meta["warnings"]:
-        print("  -", w)
-    print(f"\nTOTAL ROWS: {len(results)}")
+        rows.append({
+            "timestamp": ts, "session_label": session_label, "site_name": site,
+            "scanner_name": scanner, "scanner_id": sid, "test_name": r["test_name"],
+            "value": r["value"], "unit": r["unit"], "criteria": r["criteria"],
+            "status": r["status"], "details": r["details"], "source_file": source_name,
+            "sequence_label": r["sequence_label"], "function": r["function"],
+            "func_start": r.get("func_start") or ts, "tol_low": r["tol_low"], "tol_high": r["tol_high"],
+        })
+    return normalize_history_df(pd.DataFrame(rows))
+
+
+# =========================================================
+# SUMMARIES (shared by the UI and the PDF report)
+# =========================================================
+def function_summary(resolved):
+    """One row per (scanner, day, function): which attempt is final, and what came before."""
+    rows = []
+    d = resolved[resolved["function"].str.strip() != ""]
+    for (sid, day, func), g in d.groupby(["scanner_id", "qc_date", "function"], sort=False):
+        fin = g[g["attempt_status"].isin(["FINAL", "CONFLICT"])]
+        conflict = (fin["attempt_status"] == "CONFLICT").any()
+        status = "CONFLICT" if conflict else worst(fin["status"])
+        earlier = []
+        for (ts, fs), a in g[~g.index.isin(fin.index)].groupby(["timestamp", "func_start"]):
+            earlier.append(f"{short_time(fs)} {worst(a['status'])}")
+        rows.append({
+            "scanner_id": sid, "qc_date": day, "function": func,
+            "final_run": short_time(fin["func_start"].iloc[0]) if len(fin) else "",
+            "source_file": fin["source_file"].iloc[0] if len(fin) else "",
+            "status": status,
+            "attempts": g.groupby(["timestamp", "func_start"]).ngroups,
+            "earlier_attempts": ", ".join(sorted(earlier)),
+        })
+    out = pd.DataFrame(rows)
+    if not out.empty:
+        out["_o"] = out["function"].map(func_sort_key)
+        out = out.sort_values(["qc_date", "_o"]).drop(columns="_o").reset_index(drop=True)
+    return out
+
+
+def aggregate_rows(df):
+    """Compact view: one line per (test, mode, tolerance) with n, min..max and worst status."""
+    if df.empty:
+        return []
+    d = df.copy()
+    d["mode"] = d["sequence_label"].map(mode_of)
+    out = []
+    for (test, mode, unit, lo, hi), g in d.groupby(
+            ["test_name", "mode", "unit", "tol_low", "tol_high"], dropna=False, sort=False):
+        vals = g["value"].dropna()
+        rng = ""
+        if len(vals):
+            a, b = format_num(vals.min()), format_num(vals.max())
+            rng = a if a == b else f"{a} to {b}"
+        out.append({
+            "test": test, "mode": mode, "n": len(g), "range": f"{rng} {unit}".strip(),
+            "tolerance": str(g["criteria"].iloc[0]).replace("Tolerance: ", ""),
+            "status": worst(g["status"]), "run": short_time(g["func_start"].iloc[0]),
+        })
+    out.sort(key=lambda r: ct_sort_key(r["test"]))
+    return out
+
+
+# =========================================================
+# TREND PLOT  (final results only; failed earlier attempts as red x)
+# =========================================================
+def generate_trend_plot(resolved, scanner_id, test_name, mode):
+    d = resolved[(resolved["scanner_id"] == scanner_id) & (resolved["test_name"] == test_name)].copy()
+    d["mode"] = d["sequence_label"].map(mode_of)
+    d = d[d["mode"] == mode].dropna(subset=["value", "_when"])
+    if d.empty:
+        return None
+    fin = (d[d["attempt_status"] == "FINAL"].groupby("_when", as_index=False)
+           .agg(value=("value", "mean"), lo=("tol_low", "last"), hi=("tol_high", "last")).sort_values("_when"))
+    bad = d[(d["attempt_status"] != "FINAL") & (d["status"] == "FAIL")].groupby("_when", as_index=False)["value"].mean()
+    fig, ax = plt.subplots(figsize=(7, 3))
+    if len(fin):
+        ax.plot(fin["_when"], fin["value"], marker="o", linestyle="-", color="#1f77b4", label="Final result")
+        lo, hi = fin["lo"].dropna(), fin["hi"].dropna()
+        if len(lo) and len(hi):
+            ax.axhspan(lo.iloc[-1], hi.iloc[-1], color="#16a34a", alpha=0.12, label="Tolerance")
+    if len(bad):
+        ax.scatter(bad["_when"], bad["value"], marker="x", color="#dc2626", s=60, zorder=5,
+                   label="Failed (repeated)")
+    unit = d["unit"].iloc[0]
+    ax.set_title(f"{test_name} - {mode} (mean of slices)", fontsize=10)
+    ax.set_ylabel(unit, fontsize=9)
+    ax.grid(True, linestyle="--", alpha=0.5)
+    ax.legend(fontsize=8)
+    plt.xticks(rotation=25, fontsize=8)
+    plt.tight_layout()
+    path = CHARTS_DIR / f"trend_{sanitize_filename(scanner_id)}_{sanitize_filename(test_name)}_{sanitize_filename(mode)}.png"
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    return path
+
+
+# =========================================================
+# PDF REPORT  (function summary + final results + repeated attempts)
+# =========================================================
+def generate_pdf_report(day_df, output_path, logo_path=None):
+    """day_df = resolved rows of ONE scanner on ONE QC day (all attempts)."""
+    doc = SimpleDocTemplate(str(output_path), pagesize=A4, rightMargin=30, leftMargin=30,
+                            topMargin=30, bottomMargin=30)
+    ss = getSampleStyleSheet()
+    title = ParagraphStyle("T", parent=ss["Heading1"], fontName="Helvetica-Bold", fontSize=17,
+                           leading=21, textColor=colors.HexColor("#0f172a"))
+    h2 = ParagraphStyle("H2", parent=ss["Heading2"], fontName="Helvetica-Bold", fontSize=12,
+                        leading=15, textColor=colors.HexColor("#0f172a"), spaceBefore=10)
+    meta_s = ParagraphStyle("M", parent=ss["Normal"], fontName="Helvetica", fontSize=10, leading=14,
+                            textColor=colors.HexColor("#334155"))
+    cell = ParagraphStyle("C", parent=ss["Normal"], fontName="Helvetica", fontSize=8, leading=10,
+                          textColor=colors.HexColor("#1e293b"))
+
+    def P(text, style=cell):
+        return Paragraph(escape(str(text)), style)
+
+    def S(status):
+        col = STATUS_COLOR.get(status, AMBER)
+        return Paragraph(f'<font color="{col}"><b>{escape(str(status))}</b></font>', cell)
+
+    def table(data, widths):
+        t = Table(data, colWidths=widths, repeatRows=1)
+        t.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#f1f5f9")),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
+            ("BOX", (0, 0), (-1, -1), 1, colors.HexColor("#94a3b8")),
+            ("TOPPADDING", (0, 0), (-1, -1), 3), ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+        ]))
+        return t
+
+    story = []
+    if logo_path and Path(logo_path).exists():
+        story += [RLImage(str(logo_path), width=120, height=40), Spacer(1, 8)]
+    story.append(Paragraph(escape(APP_TITLE), title))
+    story.append(Paragraph("IEC Constancy Quality Control Report", meta_s))
+    story.append(HRFlowable(width="100%", thickness=1, color=colors.HexColor("#cbd5e1"), spaceAfter=10))
+
+    if day_df.empty:
+        doc.build(story)
+        return output_path
+
+    r0 = day_df.iloc[0]
+    story.append(Paragraph(
+        f"<b>Site:</b> {escape(r0['site_name'])}<br/><b>Scanner:</b> {escape(r0['scanner_name'])}<br/>"
+        f"<b>QC date:</b> {escape(r0['qc_date'])}<br/>"
+        f"<b>Session label:</b> {escape(r0['session_label'])}<br/>"
+        f"<b>Source files:</b> {escape(', '.join(sorted(day_df['source_file'].unique())))}", meta_s))
+
+    finals = day_df[day_df["attempt_status"].isin(["FINAL", "CONFLICT"])]
+    older = day_df[day_df["attempt_status"].isin(SUPERSEDED_STATES)]
+    fs = function_summary(day_df)
+
+    story.append(Paragraph("Function summary (latest result per function)", h2))
+    data = [[P("Function"), P("Final run"), P("Status"), P("Attempts"), P("Earlier attempts")]]
+    for _, r in fs.iterrows():
+        data.append([P(r["function"]), P(r["final_run"]), S(r["status"]), P(r["attempts"]), P(r["earlier_attempts"] or "-")])
+    story.append(table(data, [150, 60, 60, 50, 200]))
+    if (fs["status"] == "CONFLICT").any():
+        story += [Spacer(1, 6), Paragraph(
+            "<b>Warning:</b> some functions have two attempts with identical start times and need manual review.", meta_s)]
+
+    story.append(Paragraph("Final results", h2))
+    data = [[P("Test"), P("Mode / sequence"), P("n"), P("Result"), P("Tolerance"), P("Status"), P("Run")]]
+    for r in aggregate_rows(finals):
+        data.append([P(r["test"]), P(r["mode"]), P(r["n"]), P(r["range"]), P(r["tolerance"]), S(r["status"]), P(r["run"])])
+    story.append(table(data, [100, 120, 22, 72, 88, 50, 50]))
+
+    if not older.empty:
+        story.append(Paragraph("Repeated tests - earlier attempts (kept for the record)", h2))
+        data = [[P("Test"), P("Mode / sequence"), P("n"), P("Result"), P("Tolerance"), P("Status"), P("Run"), P("State")]]
+        for r in aggregate_rows(older.assign(_k=older["attempt_status"])):
+            data.append([P(r["test"]), P(r["mode"]), P(r["n"]), P(r["range"]), P(r["tolerance"]), S(r["status"]), P(r["run"]), P("")])
+        # attach state per line (state is identical per attempt)
+        st_map = older.assign(mode=older["sequence_label"].map(mode_of)).groupby(["test_name", "mode", "func_start"])["attempt_status"].first()
+        for i, r in enumerate(aggregate_rows(older), start=1):
+            state = ""
+            for (t, m, f), v in st_map.items():
+                if t == r["test"] and m == r["mode"] and short_time(f) == r["run"]:
+                    state = v
+                    break
+            data[i][7] = P(state)
+        story.append(table(data, [92, 108, 20, 66, 80, 46, 46, 56]))
+
+    doc.build(story)
+    return output_path
+
+
+# =========================================================
+# STREAMLIT UI
+# =========================================================
+def status_icon(s):
+    return {"PASS": "PASS", "FAIL": "FAIL"}.get(s, s)
+
+
+def main():
+    st.set_page_config(page_title=APP_TITLE, layout="wide")
+    st.title(APP_TITLE)
+
+    # ---------------- sidebar: GitHub ----------------
+    with st.sidebar:
+        st.header("GitHub Sync")
+        secrets_ready = bool(DEFAULT_GITHUB_TOKEN and DEFAULT_GITHUB_OWNER and DEFAULT_GITHUB_REPO)
+        if secrets_ready:
+            st.success("Connected via Streamlit Secrets")
+            box = st.expander("Override configuration")
+        else:
+            st.warning("Secrets not detected. Enter configuration:")
+            box = st.container()
+        cfg = {
+            "token": box.text_input("GitHub Token", value=DEFAULT_GITHUB_TOKEN, type="password"),
+            "owner": box.text_input("GitHub Owner", value=DEFAULT_GITHUB_OWNER),
+            "repo": box.text_input("GitHub Repo", value=DEFAULT_GITHUB_REPO),
+            "branch": box.text_input("GitHub Branch", value=DEFAULT_GITHUB_BRANCH),
+            "path": box.text_input("CSV Path in Repo", value=DEFAULT_GITHUB_CSV_PATH),
+        }
+        st.markdown("---")
+        if st.button("Fetch History from GitHub"):
+            remote, err = fetch_github_csv(cfg)
+            if err:
+                st.error(err)
+            else:
+                merged = merge_histories(load_local_history(), remote)
+                save_local_history(merged)
+                st.success(f"History merged: {len(merged)} rows (local + GitHub).")
+        debug = st.checkbox("Show parser debug", value=False)
+
+    tab_upload, tab_dash, tab_hist = st.tabs(["Upload & Parse", "Dashboard & Trends", "History Database"])
+
+    # ---------------- upload ----------------
+    with tab_upload:
+        st.subheader("Upload CT QC PDF report(s)")
+        st.caption("Upload every PDF from the same QC day (including repeats). For each function, the result "
+                   "with the latest start time is the final one; earlier attempts are kept as superseded.")
+        files = st.file_uploader("Choose CT QC PDF(s)", type=["pdf"], accept_multiple_files=True)
+        c1, c2 = st.columns(2)
+        site_input = c1.text_input("Site Name (override, applies to all files)")
+        scanner_input = c2.text_input("Scanner Name (override, applies to all files)")
+        session_label = st.text_input("Session Label / Notes", value="Routine QC")
+
+        if files:
+            cache = st.session_state.setdefault("parse_cache", {})
+            frames, parsed_info = [], []
+            for f in files:
+                key = (f.name, f.size)
+                if key not in cache:
+                    with st.spinner(f"Parsing {f.name} ..."):
+                        cache[key] = parse_ct_pdf(f)
+                meta, results, pdf_text, sections_map = cache[key]
+                site = site_input.strip() or meta["site_name"] or "Unknown Site"
+                scanner = scanner_input.strip() or meta["scanner_name"] or "Unknown Scanner"
+                frames.append(rows_from_parsed(meta, results, f.name, site, scanner, session_label))
+                parsed_info.append((f.name, meta, results, site, scanner, sections_map, pdf_text))
+
+            new_df = merge_histories(*frames)
+
+            serials = {m["serial_number"] for _, m, *_ in parsed_info if m["serial_number"]}
+            if len(serials) > 1:
+                st.error(f"These PDFs come from different scanners (serial numbers {sorted(serials)}).")
+            if new_df["scanner_id"].nunique() > 1:
+                st.warning("Files resolve to different scanner IDs (site/scanner name differs). "
+                           "Each scanner is merged separately. Use the override fields to unify them.")
+
+            for name, meta, results, site, scanner, sections_map, pdf_text in parsed_info:
+                with st.expander(f"{name}  -  {site} / {scanner}  -  {meta['timestamp_iso'] or 'no timestamp'}"):
+                    st.json({k: v for k, v in meta.items() if k not in ("summary", "function_times", "warnings")})
+                    for w in meta["warnings"]:
+                        st.warning(w)
+                    rdf = pd.DataFrame(results)
+                    if not rdf.empty:
+                        s = rdf.groupby("function")["status"].agg(
+                            lambda x: ", ".join(f"{k}:{v}" for k, v in x.value_counts().items())).reset_index()
+                        s["start"] = s["function"].map(lambda f: short_time(meta["function_times"].get(f, "")))
+                        st.dataframe(s, use_container_width=True)
+                    if debug:
+                        for k, v in sections_map.items():
+                            st.code(f"### {k} ({len(v)} chars)\n{v[:300]}...")
+
+            # preview of the merged outcome (new files + existing history)
+            history_df = load_local_history()
+            combined = merge_histories(history_df, new_df)
+            resolved = resolve_finals(combined)
+            days = set(zip(new_df["scanner_id"], resolve_finals(new_df)["qc_date"]))
+            view = resolved[[(s, d) in days for s, d in zip(resolved["scanner_id"], resolved["qc_date"])]]
+            fsum = function_summary(view)
+
+            st.markdown("### Result per function after merging (latest start time wins)")
+            if fsum.empty:
+                st.info("No results parsed.")
+            else:
+                st.dataframe(fsum.drop(columns=["scanner_id"]), use_container_width=True)
+                nf = (fsum["status"] == "FAIL").sum()
+                nr = fsum["status"].isin(["REVIEW", "CONFLICT"]).sum()
+                nc = (fsum["status"] == "CANCELED").sum()
+                if nf:
+                    st.error(f"{nf} function(s) FAIL in their final result.")
+                if nr:
+                    st.warning(f"{nr} function(s) need manual review.")
+                if nc:
+                    st.info(f"{nc} function(s) were canceled and have no valid result.")
+                if not (nf or nr or nc):
+                    st.success("All final results PASS.")
+
+            before = len(history_df)
+            if st.button("Commit Results to History"):
+                updated = merge_histories(history_df, new_df)
+                added = len(updated) - before
+                save_local_history(updated)
+                if added == 0:
+                    st.info("These results were already in the history; nothing added.")
+                else:
+                    st.success(f"Saved {added} new rows locally.")
+                if added and github_is_ready(cfg):
+                    ok, msg = push_github_csv(cfg, updated, f"QC results {datetime.now():%Y-%m-%d %H:%M}")
+                    (st.success if ok else st.warning)(msg if ok else f"Saved locally, but GitHub push failed: {msg}")
+
+    # ---------------- dashboard ----------------
+    with tab_dash:
+        st.subheader("QC Dashboard & Trends")
+        history_df = load_local_history()
+        if history_df.empty:
+            st.info("No history records available. Upload a PDF report first.")
+        else:
+            resolved = resolve_finals(history_df)
+            scanners = history_df[["scanner_id", "site_name", "scanner_name"]].drop_duplicates()
+            options = {f"{r.site_name} - {r.scanner_name} ({r.scanner_id})": r.scanner_id for r in scanners.itertuples()}
+            sid = options[st.selectbox("Select Scanner", list(options.keys()))]
+            sc = resolved[resolved["scanner_id"] == sid]
+            dates = sorted([d for d in sc["qc_date"].unique() if d], reverse=True)
+            if dates:
+                day = st.selectbox("QC date", dates)
+                day_df = sc[sc["qc_date"] == day]
+                st.markdown("### Result per function")
+                st.dataframe(function_summary(day_df).drop(columns=["scanner_id"]), use_container_width=True)
+
+                show_all = st.checkbox("Show earlier / superseded attempts in the detail table", value=False)
+                shown = day_df if show_all else day_df[day_df["attempt_status"].isin(["FINAL", "CONFLICT"])]
+                st.markdown("### Final results (compact)")
+                agg = pd.DataFrame(aggregate_rows(shown))
+                st.dataframe(agg, use_container_width=True)
+                with st.expander("All individual rows"):
+                    st.dataframe(shown.drop(columns=["_when"]), use_container_width=True)
+
+                if st.button("Generate PDF Report"):
+                    path = REPORTS_DIR / f"QC_Report_{sanitize_filename(sid)}_{day}.pdf"
+                    generate_pdf_report(day_df, path, logo_path=LOGO_PATH if LOGO_PATH.exists() else None)
+                    with open(path, "rb") as fh:
+                        st.download_button("Download PDF Report", fh.read(), file_name=path.name, mime="application/pdf")
+
+            st.markdown("### Parameter trends (final results; red x = failed attempt that was repeated)")
+            tests = sorted(sc["test_name"].unique(), key=ct_sort_key)
+            if tests:
+                t = st.selectbox("Test", tests)
+                modes = sorted(sc[sc["test_name"] == t]["sequence_label"].map(mode_of).unique())
+                m = st.selectbox("Mode / sequence", modes)
+                p = generate_trend_plot(resolved, sid, t, m)
+                if p and p.exists():
+                    st.image(str(p))
+                else:
+                    st.info("No numeric values to plot for this selection.")
+
+    # ---------------- history ----------------
+    with tab_hist:
+        st.subheader("Complete History Database")
+        history_df = load_local_history()
+        if history_df.empty:
+            st.info("History is empty.")
+        else:
+            resolved = resolve_finals(history_df).drop(columns=["_when"])
+            st.dataframe(resolved, use_container_width=True)
+            st.download_button("Download Full History CSV", history_df.to_csv(index=False).encode("utf-8"),
+                               file_name="ct_qc_history.csv", mime="text/csv")
+
+
+if __name__ == "__main__":
+    main()
