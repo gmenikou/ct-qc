@@ -125,7 +125,7 @@ def clean_lines(t):
     return [collapse(l) for l in t.splitlines() if l.strip()]
 
 
-def make_result(func, test, label, value, unit, lo, hi, status, details):
+def make_result(func, test, label, value, unit, lo, hi, status, details, reported_status=None):
     if lo is not None and hi is not None:
         crit = f"Tolerance: {fmt(lo)} to {fmt(hi)} {unit}".strip()
     else:
@@ -141,6 +141,7 @@ def make_result(func, test, label, value, unit, lo, hi, status, details):
         "function": func,
         "tol_low": lo,
         "tol_high": hi,
+        "reported_status": reported_status,
     }
 
 
@@ -167,7 +168,7 @@ def evaluate(func, label, cols, values, tols, reported):
         details = f"{fmt(v)} {unit} vs limits [{fmt(lo)}, {fmt(hi)}]"
         if conflict:
             details += f"; PDF reported {reported} but computed {row_status}"
-        out.append(make_result(func, name, label, v, unit, lo, hi, status, details))
+        out.append(make_result(func, name, label, v, unit, lo, hi, status, details, reported))
     return out
 
 
@@ -336,6 +337,10 @@ def parse_row_tables(func, text, cols_by_ctx):
                 results.append(review(func, label, f"Unexpected table context '{r['ctx']}'"))
                 continue
             evals = evaluate(func, label, cols, r["values"], r["tols"], r["reported"])
+            if func == "Noise" and title:
+                for ev in evals:
+                    if ev.get("value") is not None:
+                        ev["test_name"] = f"Noise - {title}"
             if r["ctx"] == "results" and func == "Homogeneity" and len(evals) == 4:
                 for ev, name in zip(evals, ["Diff.3", "Diff.6", "Diff.9", "Diff.12"]):
                     ev["sequence_label"] = f"{label} | {name}"
@@ -1079,6 +1084,20 @@ def main():
                             lambda x: ", ".join(f"{k}:{v}" for k, v in x.value_counts().items())).reset_index()
                         s["start"] = s["function"].map(lambda f: short_time(meta["function_times"].get(f, "")))
                         st.dataframe(s, width="stretch")
+                        with st.expander("Detailed measurement audit (values vs tolerance)"):
+                            audit_cols = [
+                                "function", "test_name", "sequence_label", "value", "unit",
+                                "tol_low", "tol_high", "status", "reported_status", "details",
+                            ]
+                            available = [c for c in audit_cols if c in rdf.columns]
+                            audit = rdf[available].copy()
+                            audit = audit.rename(columns={
+                                "sequence_label": "measurement / scan mode",
+                                "tol_low": "lower limit", "tol_high": "upper limit",
+                                "reported_status": "Siemens reported status",
+                                "status": "calculated status",
+                            })
+                            st.dataframe(audit, width="stretch", hide_index=True)
                     if debug:
                         for k, v in sections_map.items():
                             st.code(f"### {k} ({len(v)} chars)\n{v[:300]}...")
