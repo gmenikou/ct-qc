@@ -906,6 +906,68 @@ def generate_trend_plot(resolved, scanner_id, test_name, mode):
     return path
 
 
+def generate_comparison_plot(resolved, scanner_ids, test_name, mode, start_date=None, end_date=None):
+    """Overlay final QC trends for several scanners on one shared axis.
+
+    Values are averaged per QC date and scanner. Tolerance limits are drawn
+    per scanner, so differing limits remain visible rather than being merged.
+    """
+    d = resolved[
+        resolved["scanner_id"].isin(scanner_ids)
+        & (resolved["test_name"] == test_name)
+    ].copy()
+    d["mode"] = d["sequence_label"].map(mode_of)
+    d = d[(d["mode"] == mode) & (d["attempt_status"] == "FINAL")]
+    d = d.dropna(subset=["value", "_when"])
+    if start_date is not None:
+        d = d[d["_when"].dt.date >= start_date]
+    if end_date is not None:
+        d = d[d["_when"].dt.date <= end_date]
+    if d.empty:
+        return None, "No final numeric measurements for this selection."
+
+    units = sorted({str(u) for u in d["unit"].dropna() if str(u).strip()})
+    if len(units) > 1:
+        return None, "Selected systems report different units for this parameter: " + ", ".join(units)
+
+    fig, ax = plt.subplots(figsize=(10, 4.5))
+    plotted = 0
+    labels = {}
+    for sid in scanner_ids:
+        g = d[d["scanner_id"] == sid].copy()
+        if g.empty:
+            continue
+        label_parts = g[["site_name", "scanner_name"]].drop_duplicates().iloc[0]
+        label = f"{label_parts['site_name']} - {label_parts['scanner_name']}"
+        labels[sid] = label
+        g["date"] = g["_when"].dt.normalize()
+        daily = (g.groupby("date", as_index=False)
+                 .agg(value=("value", "mean"), lo=("tol_low", "mean"), hi=("tol_high", "mean")))
+        date_col = "date"
+        color = f"C{plotted % 10}"
+        ax.plot(daily[date_col], daily["value"], marker="o", linewidth=2,
+                color=color, label=label)
+        if daily["lo"].notna().any():
+            ax.plot(daily[date_col], daily["lo"], linestyle="--", linewidth=0.9,
+                    alpha=0.65, color=color)
+        if daily["hi"].notna().any():
+            ax.plot(daily[date_col], daily["hi"], linestyle=":", linewidth=0.9,
+                    alpha=0.8, color=color)
+        plotted += 1
+
+    if not plotted:
+        plt.close(fig)
+        return None, "No data available for the selected systems."
+    ax.set_title(f"Cross-system comparison: {test_name} - {mode}", fontsize=11)
+    ax.set_ylabel(units[0] if units else "Value", fontsize=9)
+    ax.set_xlabel("QC date", fontsize=9)
+    ax.grid(True, linestyle="--", alpha=0.4)
+    ax.legend(fontsize=8, loc="best")
+    ax.tick_params(axis="x", rotation=25, labelsize=8)
+    fig.tight_layout()
+    return fig, None
+
+
 # =========================================================
 # PDF REPORT  (function summary + final results + repeated attempts)
 # =========================================================
@@ -1190,6 +1252,63 @@ def main():
                     st.image(str(p))
                 else:
                     st.info("No numeric values to plot for this selection.")
+
+            # Cross-system comparison: same parameter/mode, multiple scanner lines.
+            st.markdown("### Compare different CT systems")
+            st.caption("Select two or more systems to overlay their final QC results. "
+                       "Solid lines are measured values; dashed/dotted lines show each system's "
+                       "own lower/upper tolerance limits.")
+            system_labels = {}
+            for r in scanners.itertuples():
+                system_labels[f"{r.site_name} - {r.scanner_name} ({r.scanner_id})"] = r.scanner_id
+            selected_labels = st.multiselect(
+                "Systems to compare", list(system_labels.keys()),
+                default=list(system_labels.keys())[:min(3, len(system_labels))],
+                key="cross_system_selection")
+            selected_ids = list(dict.fromkeys(system_labels[x] for x in selected_labels))
+            if len(selected_ids) < 2:
+                st.info("Select at least two systems to display parallel trendlines.")
+            else:
+                comparison_data = resolved[resolved["scanner_id"].isin(selected_ids)].copy()
+                comparison_data["mode"] = comparison_data["sequence_label"].map(mode_of)
+                comparable_tests = []
+                for test_name in sorted(comparison_data["test_name"].dropna().unique(), key=ct_sort_key):
+                    test_rows = comparison_data[comparison_data["test_name"] == test_name]
+                    systems_with_test = set(test_rows["scanner_id"].unique())
+                    if len(systems_with_test) >= 2:
+                        comparable_tests.append(test_name)
+                if not comparable_tests:
+                    st.warning("The selected systems do not yet share a common test parameter.")
+                else:
+                    comp_test = st.selectbox("Parameter to compare", comparable_tests, key="cross_test")
+                    test_rows = comparison_data[comparison_data["test_name"] == comp_test]
+                    comparable_modes = []
+                    for mode_name in sorted(test_rows["mode"].dropna().unique()):
+                        mode_rows = test_rows[test_rows["mode"] == mode_name]
+                        if mode_rows["scanner_id"].nunique() >= 2:
+                            comparable_modes.append(mode_name)
+                    if not comparable_modes:
+                        st.warning("This parameter has no scan mode/sequence represented on at least two systems.")
+                    else:
+                        comp_mode = st.selectbox("Mode / sequence to compare", comparable_modes, key="cross_mode")
+                        eligible = test_rows[test_rows["mode"] == comp_mode]
+                        min_day = eligible["_when"].dropna().dt.date.min()
+                        max_day = eligible["_when"].dropna().dt.date.max()
+                        date_cols = st.columns(2)
+                        start_day = date_cols[0].date_input("From", value=min_day, key="cross_from")
+                        end_day = date_cols[1].date_input("To", value=max_day, key="cross_to")
+                        if start_day > end_day:
+                            st.warning("The start date must be on or before the end date.")
+                        else:
+                            fig, error = generate_comparison_plot(
+                                resolved, selected_ids, comp_test, comp_mode, start_day, end_day)
+                            if error:
+                                st.info(error)
+                            else:
+                                st.pyplot(fig, clear_figure=True, use_container_width=True)
+                                plt.close(fig)
+                                st.caption("Each point is the mean of that system's final measurements on that QC date. "
+                                           "Tolerance lines are calculated separately for each system.")
 
     # ---------------- history ----------------
     with tab_hist:
