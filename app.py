@@ -574,10 +574,6 @@ def resolve_finals(df):
 # CLI:  python ct_parser.py report.pdf
 # ----------------------------------------------------------------------------
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: python ct_parser.py report.pdf")
-        sys.exit(1)
-
     path = sys.argv[1]
     meta, results, _, secs = parse_ct_pdf(path)
     print("META:", {k: v for k, v in meta.items() if k not in ("summary", "warnings")})
