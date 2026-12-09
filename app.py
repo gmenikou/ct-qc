@@ -630,6 +630,8 @@ FUNC_ORDER = [n for n in SECTION_NAMES if n != "Calibration"]
 STATUS_RANK = {"FAIL": 3, "CONFLICT": 3, "REVIEW": 2, "CANCELED": 1, "PASS": 0}
 STATUS_COLOR = {"PASS": "#16a34a", "FAIL": "#dc2626"}  # everything else amber
 AMBER = "#d97706"
+SUMMARY_COLS = ["scanner_id", "qc_date", "function", "final_run", "source_file",
+                "status", "attempts", "earlier_attempts"]
 SUPERSEDED_STATES = ["SUPERSEDED", "CANCELED_ATTEMPT", "CONFLICT"]
 DEDUPE_KEY = ["scanner_id", "timestamp", "func_start", "test_name", "sequence_label"]
 
@@ -835,7 +837,7 @@ def function_summary(resolved):
             "attempts": g.groupby(["timestamp", "func_start"]).ngroups,
             "earlier_attempts": ", ".join(sorted(earlier)),
         })
-    out = pd.DataFrame(rows)
+    out = pd.DataFrame(rows, columns=SUMMARY_COLS)
     if not out.empty:
         out["_o"] = out["function"].map(func_sort_key)
         out = out.sort_values(["qc_date", "_o"]).drop(columns="_o").reset_index(drop=True)
@@ -1076,7 +1078,7 @@ def main():
                         s = rdf.groupby("function")["status"].agg(
                             lambda x: ", ".join(f"{k}:{v}" for k, v in x.value_counts().items())).reset_index()
                         s["start"] = s["function"].map(lambda f: short_time(meta["function_times"].get(f, "")))
-                        st.dataframe(s, use_container_width=True)
+                        st.dataframe(s, width="stretch")
                     if debug:
                         for k, v in sections_map.items():
                             st.code(f"### {k} ({len(v)} chars)\n{v[:300]}...")
@@ -1093,7 +1095,7 @@ def main():
             if fsum.empty:
                 st.info("No results parsed.")
             else:
-                st.dataframe(fsum.drop(columns=["scanner_id"]), use_container_width=True)
+                st.dataframe(fsum.drop(columns=["scanner_id"], errors="ignore"), width="stretch")
                 nf = (fsum["status"] == "FAIL").sum()
                 nr = fsum["status"].isin(["REVIEW", "CONFLICT"]).sum()
                 nc = (fsum["status"] == "CANCELED").sum()
@@ -1136,15 +1138,21 @@ def main():
                 day = st.selectbox("QC date", dates)
                 day_df = sc[sc["qc_date"] == day]
                 st.markdown("### Result per function")
-                st.dataframe(function_summary(day_df).drop(columns=["scanner_id"]), use_container_width=True)
+                fsum_day = function_summary(day_df)
+                if fsum_day.empty:
+                    st.info("This day was saved by an older version of the app (no per-function data), "
+                            "so there is no per-function summary. The detail table below still shows the rows. "
+                            "Re-upload the PDF to get the full view.")
+                else:
+                    st.dataframe(fsum_day.drop(columns=["scanner_id"], errors="ignore"), width="stretch")
 
                 show_all = st.checkbox("Show earlier / superseded attempts in the detail table", value=False)
                 shown = day_df if show_all else day_df[day_df["attempt_status"].isin(["FINAL", "CONFLICT"])]
                 st.markdown("### Final results (compact)")
                 agg = pd.DataFrame(aggregate_rows(shown))
-                st.dataframe(agg, use_container_width=True)
+                st.dataframe(agg, width="stretch")
                 with st.expander("All individual rows"):
-                    st.dataframe(shown.drop(columns=["_when"]), use_container_width=True)
+                    st.dataframe(shown.drop(columns=["_when"]), width="stretch")
 
                 if st.button("Generate PDF Report"):
                     path = REPORTS_DIR / f"QC_Report_{sanitize_filename(sid)}_{day}.pdf"
@@ -1172,7 +1180,7 @@ def main():
             st.info("History is empty.")
         else:
             resolved = resolve_finals(history_df).drop(columns=["_when"])
-            st.dataframe(resolved, use_container_width=True)
+            st.dataframe(resolved, width="stretch")
             st.download_button("Download Full History CSV", history_df.to_csv(index=False).encode("utf-8"),
                                file_name="ct_qc_history.csv", mime="text/csv")
 
